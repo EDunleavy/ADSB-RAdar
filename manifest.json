@@ -1,7 +1,7 @@
 {
   "enabled": true,
-  "version": "2026.07.18.1",
+  "version": "2026.07.25.1",
   "url": "https://raw.githubusercontent.com/EDunleavy/ADSB-RAdar/main/ADSBRadarGift.bin",
-  "md5": "16a29298faa67dd3c6ee35580458df91",
-  "signature": "36476970b8b17645b5d0850e0d269dad8c6d2ad466463326a778c9f399ed8302"
+  "md5": "5a416b656a7ff1438cd42f7133773a5d",
+  "signature": "ae22b87f85a214965b53700ce0f0440990e8bb81227401c47566972b23e59a72"
 }
