@@ -1,0 +1,8 @@
+build/
+.arduino/
+ota-secret.txt
+*.elf
+*.map
+*.merged.bin
+*.bootloader.bin
+*.partitions.bin
