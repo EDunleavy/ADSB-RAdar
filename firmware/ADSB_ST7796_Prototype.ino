@@ -5,6 +5,7 @@
 #include <Update.h>
 #include <ArduinoJson.h>
 #include <Arduino_GFX_Library.h>
+#include <Preferences.h>
 #include <math.h>
 #include <time.h>
 #include "mbedtls/md.h"
@@ -18,12 +19,13 @@
 #define CYAN      0x07FF
 #define YELLOW    0xFFE0
 #define ORANGE    0xFD20
+#define MAGENTA   0xF81F
 #define DARKGREEN 0x0320
 #define GRAY      0x8410
 
 const char *SETUP_AP_NAME = "ADSB-Radar-Setup";
 const char *TIME_ZONE = "CST6CDT,M3.2.0,M11.1.0";
-const char *FIRMWARE_VERSION = "2026.12.21.1";
+const char *FIRMWARE_VERSION = "2026.12.21.2";
 const char *REMOTE_OTA_MANIFEST_URL = "https://raw.githubusercontent.com/EDunleavy/ADSB-RAdar/main/manifest.json";
 const bool REMOTE_OTA_ENABLED = true;
 const char *REMOTE_OTA_SECRET = "REPLACE_WITH_PRIVATE_OTA_SECRET";
@@ -111,24 +113,74 @@ enum UpdateChoice {
 
 enum ScreenMode {
   SCREEN_HOME,
-  SCREEN_RADAR
+  SCREEN_RADAR,
+  SCREEN_SETTINGS
 };
 
 enum HomeRow {
   HOME_AIRPORT,
   HOME_RADIUS,
   HOME_AIRLINE,
+  HOME_SETTINGS,
   HOME_VIEW_RADAR,
   HOME_ROW_COUNT
 };
 
+enum SettingsRow {
+  SETTING_BRIGHTNESS,
+  SETTING_UNITED_COLOR,
+  SETTING_SOUTHWEST_COLOR,
+  SETTING_DELTA_COLOR,
+  SETTING_AMERICAN_COLOR,
+  SETTING_OTHER_COLOR,
+  SETTING_REFRESH_RATE,
+  SETTING_AIRPORT_MARKERS,
+  SETTING_BACK,
+  SETTINGS_ROW_COUNT
+};
+
+struct ColorOption {
+  const char *name;
+  uint16_t value;
+};
+
+const ColorOption colorOptions[] = {
+  {"WHITE", WHITE},
+  {"BLUE", AIRLINE_BLUE},
+  {"CYAN", CYAN},
+  {"GREEN", GREEN},
+  {"YELLOW", YELLOW},
+  {"ORANGE", ORANGE},
+  {"RED", RED},
+  {"MAGENTA", MAGENTA}
+};
+
+const int COLOR_OPTION_COUNT = sizeof(colorOptions) / sizeof(colorOptions[0]);
+const int brightnessOptions[] = {20, 40, 60, 80, 100};
+const int BRIGHTNESS_OPTION_COUNT = sizeof(brightnessOptions) / sizeof(brightnessOptions[0]);
+const int refreshMinutesOptions[] = {1, 2, 5, 10};
+const int REFRESH_OPTION_COUNT = sizeof(refreshMinutesOptions) / sizeof(refreshMinutesOptions[0]);
+const int SETTINGS_VISIBLE_ROWS = 6;
+
 ScreenMode screenMode = SCREEN_HOME;
 int selectedHomeRow = HOME_AIRPORT;
 bool editingHomeValue = false;
+int selectedSettingsRow = SETTING_BRIGHTNESS;
+int settingsScrollTop = 0;
+bool editingSettingsValue = false;
 bool radarDrawn = false;
 
+uint8_t brightnessIndex = 4;
+uint8_t unitedColorIndex = 1;
+uint8_t southwestColorIndex = 5;
+uint8_t deltaColorIndex = 6;
+uint8_t americanColorIndex = 0;
+uint8_t otherColorIndex = 0;
+uint8_t refreshRateIndex = 2;
+bool showAirportMarkers = true;
+Preferences preferences;
+
 unsigned long lastFetchMs = 0;
-const unsigned long FETCH_INTERVAL_MS = 300000;
 const unsigned long WEATHER_INTERVAL_MS = 600000;
 const unsigned long REMOTE_OTA_INTERVAL_MS = 21600000;
 const unsigned long CLOCK_RETRY_INTERVAL_MS = 300000;
@@ -223,6 +275,45 @@ int aircraftDirtyRectCount = 0;
 bool statusPanelInitialized = false;
 
 String statusLine = "STARTING";
+
+uint8_t validatedIndex(uint8_t value, int count, uint8_t fallback) {
+  return value < count ? value : fallback;
+}
+
+void loadSettings() {
+  preferences.begin("adsbradar", true);
+  brightnessIndex = validatedIndex(preferences.getUChar("bright", 4), BRIGHTNESS_OPTION_COUNT, 4);
+  unitedColorIndex = validatedIndex(preferences.getUChar("ualColor", 1), COLOR_OPTION_COUNT, 1);
+  southwestColorIndex = validatedIndex(preferences.getUChar("swaColor", 5), COLOR_OPTION_COUNT, 5);
+  deltaColorIndex = validatedIndex(preferences.getUChar("dalColor", 6), COLOR_OPTION_COUNT, 6);
+  americanColorIndex = validatedIndex(preferences.getUChar("aalColor", 0), COLOR_OPTION_COUNT, 0);
+  otherColorIndex = validatedIndex(preferences.getUChar("otherColor", 0), COLOR_OPTION_COUNT, 0);
+  refreshRateIndex = validatedIndex(preferences.getUChar("refresh", 2), REFRESH_OPTION_COUNT, 2);
+  showAirportMarkers = preferences.getBool("airports", true);
+  preferences.end();
+}
+
+void saveSettings() {
+  preferences.begin("adsbradar", false);
+  preferences.putUChar("bright", brightnessIndex);
+  preferences.putUChar("ualColor", unitedColorIndex);
+  preferences.putUChar("swaColor", southwestColorIndex);
+  preferences.putUChar("dalColor", deltaColorIndex);
+  preferences.putUChar("aalColor", americanColorIndex);
+  preferences.putUChar("otherColor", otherColorIndex);
+  preferences.putUChar("refresh", refreshRateIndex);
+  preferences.putBool("airports", showAirportMarkers);
+  preferences.end();
+}
+
+void applyBrightness() {
+  int duty = map(brightnessOptions[brightnessIndex], 0, 100, 0, 255);
+  analogWrite(TFT_BLK, duty);
+}
+
+unsigned long currentFetchIntervalMs() {
+  return (unsigned long)refreshMinutesOptions[refreshRateIndex] * 60000UL;
+}
 
 double degToRad(double deg) {
   return deg * PI / 180.0;
@@ -559,6 +650,8 @@ bool projectToRadar(double lat, double lon, int rangeMiles, int &x, int &y) {
 }
 
 void drawAirports(int rangeMiles) {
+  if (!showAirportMarkers) return;
+
   int airportCount = sizeof(airports) / sizeof(airports[0]);
 
   for (int i = 0; i < airportCount; i++) {
@@ -623,10 +716,11 @@ void drawAircraftSymbol(int x, int y, double headingDeg, uint16_t color) {
 }
 
 uint16_t aircraftAirlineColor(const char *callsign) {
-  if (callsignStartsWith(callsign, "UAL")) return AIRLINE_BLUE;
-  if (callsignStartsWith(callsign, "SWA")) return ORANGE;
-  if (callsignStartsWith(callsign, "DAL")) return RED;
-  return WHITE;
+  if (callsignStartsWith(callsign, "UAL")) return colorOptions[unitedColorIndex].value;
+  if (callsignStartsWith(callsign, "SWA")) return colorOptions[southwestColorIndex].value;
+  if (callsignStartsWith(callsign, "DAL")) return colorOptions[deltaColorIndex].value;
+  if (callsignStartsWith(callsign, "AAL")) return colorOptions[americanColorIndex].value;
+  return colorOptions[otherColorIndex].value;
 }
 
 void drawAircraftLabel(int x, int y, const char *callsign, uint16_t color) {
@@ -766,32 +860,30 @@ String homeRowValue(int row) {
 }
 
 void drawHomeRow(int row) {
-  const int rowY = 62 + row * 54;
+  const int rowY = 54 + row * 44;
   const bool selected = row == selectedHomeRow;
   const bool editing = selected && editingHomeValue;
   const uint16_t rowColor = selected ? 0x10A2 : BLACK;
 
-  gfx->fillRect(24, rowY, 432, 46, rowColor);
-  gfx->drawRect(24, rowY, 432, 46, editing ? YELLOW : (selected ? GREEN : 0x2945));
+  gfx->fillRect(24, rowY, 432, 38, rowColor);
+  gfx->drawRect(24, rowY, 432, 38, editing ? YELLOW : (selected ? GREEN : 0x2945));
 
-  if (row == HOME_VIEW_RADAR) {
-    gfx->setTextSize(2);
-    gfx->setTextColor(selected ? GREEN : WHITE);
-    gfx->setCursor(164, rowY + 15);
-    gfx->print("VIEW RADAR");
+  if (row == HOME_SETTINGS || row == HOME_VIEW_RADAR) {
+    drawCenteredText(row == HOME_SETTINGS ? "SETTINGS" : "VIEW RADAR",
+                     rowY + 11, selected ? GREEN : WHITE, 2);
     return;
   }
 
   const char *labels[] = {"AIRPORT", "RADIUS", "AIRLINE"};
   gfx->setTextSize(2);
   gfx->setTextColor(selected ? WHITE : GRAY);
-  gfx->setCursor(42, rowY + 15);
+  gfx->setCursor(42, rowY + 11);
   gfx->print(labels[row]);
 
   String value = homeRowValue(row);
   int valueX = max(250, 438 - (int)value.length() * 12);
   gfx->setTextColor(editing ? YELLOW : CYAN);
-  gfx->setCursor(valueX, rowY + 15);
+  gfx->setCursor(valueX, rowY + 11);
   gfx->print(value);
 }
 
@@ -825,6 +917,144 @@ void changeHomeValue(int direction) {
 
   lastFetchMs = 0;
   drawHomeRow(selectedHomeRow);
+}
+
+bool isColorSettingRow(int row) {
+  return row >= SETTING_UNITED_COLOR && row <= SETTING_OTHER_COLOR;
+}
+
+uint8_t colorIndexForSettingRow(int row) {
+  if (row == SETTING_UNITED_COLOR) return unitedColorIndex;
+  if (row == SETTING_SOUTHWEST_COLOR) return southwestColorIndex;
+  if (row == SETTING_DELTA_COLOR) return deltaColorIndex;
+  if (row == SETTING_AMERICAN_COLOR) return americanColorIndex;
+  return otherColorIndex;
+}
+
+const char *settingsRowLabel(int row) {
+  switch (row) {
+    case SETTING_BRIGHTNESS: return "BRIGHTNESS";
+    case SETTING_UNITED_COLOR: return "UNITED";
+    case SETTING_SOUTHWEST_COLOR: return "SOUTHWEST";
+    case SETTING_DELTA_COLOR: return "DELTA";
+    case SETTING_AMERICAN_COLOR: return "AMERICAN";
+    case SETTING_OTHER_COLOR: return "OTHER";
+    case SETTING_REFRESH_RATE: return "REFRESH";
+    case SETTING_AIRPORT_MARKERS: return "AIRPORTS";
+    default: return "BACK";
+  }
+}
+
+String settingsRowValue(int row) {
+  if (row == SETTING_BRIGHTNESS) return String(brightnessOptions[brightnessIndex]) + "%";
+  if (isColorSettingRow(row)) return String(colorOptions[colorIndexForSettingRow(row)].name);
+  if (row == SETTING_REFRESH_RATE) return String(refreshMinutesOptions[refreshRateIndex]) + " MIN";
+  if (row == SETTING_AIRPORT_MARKERS) return showAirportMarkers ? "ON" : "OFF";
+  return "OPEN";
+}
+
+void drawSettingsRow(int row) {
+  if (row < settingsScrollTop || row >= settingsScrollTop + SETTINGS_VISIBLE_ROWS) return;
+
+  const int visibleIndex = row - settingsScrollTop;
+  const int rowY = 44 + visibleIndex * 40;
+  const bool selected = row == selectedSettingsRow;
+  const bool editing = selected && editingSettingsValue;
+  const uint16_t rowColor = selected ? 0x10A2 : BLACK;
+
+  gfx->fillRect(18, rowY, 444, 36, rowColor);
+  gfx->drawRect(18, rowY, 444, 36, editing ? YELLOW : (selected ? GREEN : 0x2945));
+
+  if (row == SETTING_BACK) {
+    drawCenteredText("BACK", rowY + 10, selected ? GREEN : WHITE, 2);
+    return;
+  }
+
+  gfx->setTextSize(2);
+  gfx->setTextColor(selected ? WHITE : GRAY);
+  gfx->setCursor(30, rowY + 10);
+  gfx->print(settingsRowLabel(row));
+
+  String value = settingsRowValue(row);
+  uint16_t valueColor = editing ? YELLOW : CYAN;
+
+  if (isColorSettingRow(row)) {
+    uint16_t swatchColor = colorOptions[colorIndexForSettingRow(row)].value;
+    gfx->fillRect(292, rowY + 8, 20, 20, swatchColor);
+    gfx->drawRect(291, rowY + 7, 22, 22, WHITE);
+    gfx->setTextColor(valueColor);
+    gfx->setCursor(326, rowY + 10);
+    gfx->print(value);
+  } else {
+    int valueX = max(300, 438 - (int)value.length() * 12);
+    gfx->setTextColor(valueColor);
+    gfx->setCursor(valueX, rowY + 10);
+    gfx->print(value);
+  }
+}
+
+void drawSettingsFooter() {
+  gfx->fillRect(0, 286, SCREEN_W, 34, BLACK);
+  gfx->drawFastHLine(18, 286, 444, 0x2945);
+  drawCenteredText(editingSettingsValue ? "TURN TO CHANGE  PRESS TO SAVE" : "TURN TO SELECT  PRESS TO OPEN",
+                   302, editingSettingsValue ? YELLOW : GRAY, 1);
+}
+
+void drawSettingsList() {
+  gfx->fillRect(0, 41, SCREEN_W, 244, BLACK);
+  for (int row = settingsScrollTop;
+       row < min(settingsScrollTop + SETTINGS_VISIBLE_ROWS, (int)SETTINGS_ROW_COUNT);
+       row++) {
+    drawSettingsRow(row);
+  }
+}
+
+bool ensureSettingsSelectionVisible() {
+  int previousTop = settingsScrollTop;
+
+  if (selectedSettingsRow < settingsScrollTop) {
+    settingsScrollTop = selectedSettingsRow;
+  } else if (selectedSettingsRow >= settingsScrollTop + SETTINGS_VISIBLE_ROWS) {
+    settingsScrollTop = selectedSettingsRow - SETTINGS_VISIBLE_ROWS + 1;
+  }
+
+  settingsScrollTop = constrain(settingsScrollTop, 0, SETTINGS_ROW_COUNT - SETTINGS_VISIBLE_ROWS);
+  return previousTop != settingsScrollTop;
+}
+
+void drawSettingsScreen() {
+  screenMode = SCREEN_SETTINGS;
+  editingHomeValue = false;
+  radarDrawn = false;
+  statusPanelInitialized = false;
+  ensureSettingsSelectionVisible();
+
+  gfx->fillScreen(BLACK);
+  drawCenteredText("SETTINGS", 10, GREEN, 3);
+  drawSettingsList();
+  drawSettingsFooter();
+}
+
+void changeSettingValue(int direction) {
+  if (selectedSettingsRow == SETTING_BRIGHTNESS) {
+    brightnessIndex = (brightnessIndex + direction + BRIGHTNESS_OPTION_COUNT) % BRIGHTNESS_OPTION_COUNT;
+    applyBrightness();
+  } else if (isColorSettingRow(selectedSettingsRow)) {
+    uint8_t next = (colorIndexForSettingRow(selectedSettingsRow) + direction + COLOR_OPTION_COUNT) % COLOR_OPTION_COUNT;
+    if (selectedSettingsRow == SETTING_UNITED_COLOR) unitedColorIndex = next;
+    else if (selectedSettingsRow == SETTING_SOUTHWEST_COLOR) southwestColorIndex = next;
+    else if (selectedSettingsRow == SETTING_DELTA_COLOR) deltaColorIndex = next;
+    else if (selectedSettingsRow == SETTING_AMERICAN_COLOR) americanColorIndex = next;
+    else otherColorIndex = next;
+    radarDrawn = false;
+  } else if (selectedSettingsRow == SETTING_REFRESH_RATE) {
+    refreshRateIndex = (refreshRateIndex + direction + REFRESH_OPTION_COUNT) % REFRESH_OPTION_COUNT;
+  } else if (selectedSettingsRow == SETTING_AIRPORT_MARKERS) {
+    showAirportMarkers = !showAirportMarkers;
+    radarDrawn = false;
+  }
+
+  drawSettingsRow(selectedSettingsRow);
 }
 
 String makeOpenSkyUrl() {
@@ -1038,6 +1268,20 @@ void handleEncoder() {
       drawHomeRow(previousRow);
       drawHomeRow(selectedHomeRow);
     }
+  } else if (screenMode == SCREEN_SETTINGS && step != 0) {
+    if (editingSettingsValue) {
+      changeSettingValue(step);
+    } else {
+      int previousRow = selectedSettingsRow;
+      selectedSettingsRow = (selectedSettingsRow + step + SETTINGS_ROW_COUNT) % SETTINGS_ROW_COUNT;
+
+      if (ensureSettingsSelectionVisible()) {
+        drawSettingsList();
+      } else {
+        drawSettingsRow(previousRow);
+        drawSettingsRow(selectedSettingsRow);
+      }
+    }
   }
 
   if (!buttonPressed(encoderButton)) return;
@@ -1048,14 +1292,37 @@ void handleEncoder() {
     return;
   }
 
-  if (selectedHomeRow == HOME_VIEW_RADAR) {
-    openRadarScreen();
+  if (screenMode == SCREEN_SETTINGS) {
+    if (selectedSettingsRow == SETTING_BACK && !editingSettingsValue) {
+      saveSettings();
+      drawHomeScreen();
+      return;
+    }
+
+    editingSettingsValue = !editingSettingsValue;
+    if (!editingSettingsValue) saveSettings();
+    drawSettingsRow(selectedSettingsRow);
+    drawSettingsFooter();
     return;
   }
 
-  editingHomeValue = !editingHomeValue;
-  drawHomeRow(selectedHomeRow);
-  drawHomeFooter();
+  if (screenMode == SCREEN_HOME) {
+    if (selectedHomeRow == HOME_VIEW_RADAR) {
+      openRadarScreen();
+      return;
+    }
+
+    if (selectedHomeRow == HOME_SETTINGS) {
+      editingHomeValue = false;
+      editingSettingsValue = false;
+      drawSettingsScreen();
+      return;
+    }
+
+    editingHomeValue = !editingHomeValue;
+    drawHomeRow(selectedHomeRow);
+    drawHomeFooter();
+  }
 }
 
 void connectWiFi() {
@@ -1405,6 +1672,7 @@ void checkRemoteOta(bool forceCheck) {
     showRemoteOtaMessage("Remote OTA", "Bad signature");
     delay(1200);
     if (screenMode == SCREEN_RADAR) drawRadar(true);
+    else if (screenMode == SCREEN_SETTINGS) drawSettingsScreen();
     else drawHomeScreen();
     return;
   }
@@ -1417,6 +1685,7 @@ void checkRemoteOta(bool forceCheck) {
     showRemoteOtaMessage("Remote OTA", "Skipped");
     delay(1200);
     if (screenMode == SCREEN_RADAR) drawRadar(true);
+    else if (screenMode == SCREEN_SETTINGS) drawSettingsScreen();
     else drawHomeScreen();
     return;
   }
@@ -1428,7 +1697,8 @@ void checkRemoteOta(bool forceCheck) {
 
 void setup() {
   pinMode(TFT_BLK, OUTPUT);
-  digitalWrite(TFT_BLK, HIGH);
+  loadSettings();
+  applyBrightness();
 
   pinMode(ENCODER_CLK_PIN, INPUT_PULLUP);
   pinMode(ENCODER_DT_PIN, INPUT_PULLUP);
@@ -1465,7 +1735,7 @@ void loop() {
   handleEncoder();
 
   if (screenMode == SCREEN_RADAR &&
-      (lastFetchMs == 0 || millis() - lastFetchMs > FETCH_INTERVAL_MS)) {
+      (lastFetchMs == 0 || millis() - lastFetchMs > currentFetchIntervalMs())) {
     fetchAircraft();
     lastFetchMs = millis();
   }

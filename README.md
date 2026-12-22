@@ -2,6 +2,10 @@
 
 This repository hosts source and remote firmware updates for the ESP32 ADS-B radar using the 3.5-inch ST7796 display and KY-040 rotary encoder.
 
+## On-Device Settings
+
+Choose `SETTINGS` on the main selection screen with the rotary encoder. The menu stores brightness, United/Southwest/Delta/American/other airline colors, traffic refresh rate, and airport-marker visibility in ESP32 nonvolatile memory so they survive restarts and firmware updates.
+
 ## Repository Files
 
 - `firmware/ADSB_ST7796_Prototype.ino`: public source with the private OTA key removed.
